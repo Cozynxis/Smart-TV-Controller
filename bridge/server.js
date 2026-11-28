@@ -12,7 +12,7 @@ const app=express();
 const PORT=Number(process.env.PORT||8765);
 const ROOT=path.resolve(__dirname,'..');
 const STORE=path.join(__dirname,'devices.local.json');
-const VERSION='0.7.0';
+const VERSION='0.7.1';
 const PAIR_SECRET='ZmVay1EQVFOaZhwQ4Kv81ypLAZNczV9sG4KkseXWn1NEk6cXmPKO/MCa9sryslvLCFMnNe4Z4CPXzToowvhHvA==';
 const pairSessions=new Map();
 const pairLocks=new Map();
@@ -33,6 +33,8 @@ function getSaved(id){return store.devices[id]||null}
 function saveDevice(d){const id=d.id||`${d.brand||'philips'}:${d.ip}`;store.devices[id]={...(store.devices[id]||{}),...d,id};persist();return store.devices[id]}
 function sanitizeDevice(d){if(!d)return d;const x={...d};delete x.credentials;return x}
 function parseJson(t){try{return t?JSON.parse(t):{}}catch{return {raw:t}}}
+function validIp(ip){return String(ip||'').split('.').length===4&&String(ip).split('.').every(p=>/^\d{1,3}$/.test(p)&&Number(p)<=255)}
+function assertIp(ip){if(!validIp(ip))throw err('Voer een geldig IPv4-adres van je TV in.',400,'invalid_ip');return ip}
 function wait(ms){return new Promise(r=>setTimeout(r,ms))}
 function timeoutSignal(ms){return typeof AbortSignal!=='undefined'&&AbortSignal.timeout?AbortSignal.timeout(ms):undefined}
 function err(message,status,code,data){const e=new Error(message);e.status=status;e.code=code;e.data=data;return e}
@@ -66,7 +68,26 @@ function httpsResponse(url,{method='GET',body,headers={},timeoutMs=7500}={}){ret
 function parseDigest(header=''){const src=String(Array.isArray(header)?header[0]:header).replace(/^Digest\s+/i,''),o={};const re=/(\w+)=(?:"([^"]*)"|([^,\s]+))/g;let m;while((m=re.exec(src)))o[m[1].toLowerCase()]=m[2]??m[3];return o}
 function hash(alg,s){const a=String(alg||'MD5').toUpperCase(),n=a.startsWith('SHA-256')?'sha256':a.startsWith('SHA-512-256')?'sha512-256':'md5';return crypto.createHash(n).update(s).digest('hex')}
 function digestAuth(url,method,creds,challenge){const c=parseDigest(challenge);if(!c.realm||!c.nonce)throw new Error('Invalid Digest challenge');const u=new URL(url),uri=u.pathname+u.search,alg=c.algorithm||'MD5',cnonce=crypto.randomBytes(8).toString('hex'),nc='00000001',qop=String(c.qop||'').split(',').map(x=>x.trim().replace(/^"|"$/g,'')).find(x=>x==='auth')||'';let ha1=hash(alg,`${creds.username}:${c.realm}:${creds.password}`);if(String(alg).toLowerCase().endsWith('-sess'))ha1=hash(alg,`${ha1}:${c.nonce}:${cnonce}`);const ha2=hash(alg,`${method}:${uri}`),response=qop?hash(alg,`${ha1}:${c.nonce}:${nc}:${cnonce}:${qop}:${ha2}`):hash(alg,`${ha1}:${c.nonce}:${ha2}`),p=[`username="${creds.username}"`,`realm="${c.realm}"`,`nonce="${c.nonce}"`,`uri="${uri}"`,`response="${response}"`];if(c.algorithm)p.push(`algorithm=${c.algorithm}`);if(c.opaque)p.push(`opaque="${c.opaque}"`);if(qop)p.push(`qop=${qop}`,`nc=${nc}`,`cnonce="${cnonce}"`);return `Digest ${p.join(', ')}`}
-async function secureJson(url,{method='GET',body}={},creds){const u=new URL(url),probe=await httpsResponse(`${u.protocol}//${u.host}/6/system`,{method:'GET',timeoutMs:6500});if(probe.status!==401||!probe.headers['www-authenticate'])throw err(`Digest challenge failed (HTTP ${probe.status})`,probe.status,'digest_failed');let auth=digestAuth(url,method,creds,probe.headers['www-authenticate']),r=await httpsResponse(url,{method,body,headers:{Authorization:auth},timeoutMs:8500});if(r.status===401&&r.headers['www-authenticate']){auth=digestAuth(url,method,creds,r.headers['www-authenticate']);r=await httpsResponse(url,{method,body,headers:{Authorization:auth},timeoutMs:8500})}if(r.status<200||r.status>=300)throw err(r.data.error_text||r.data.error||r.data.message||`HTTP ${r.status}`,r.status,'secure_http_error',r.data);return r.data}
+async function secureJson(url,{method='GET',body}={},creds){
+  if(!creds?.username||!creds?.password)throw err('Secure credentials ontbreken.',409,'secure_control_required');
+  const u=new URL(url);
+  // Get the digest challenge from the target route, not only /6/system.
+  let probe=await httpsResponse(url,{timeoutMs:7000});
+  let challenge=probe.headers['www-authenticate'];
+  if(!challenge){
+    probe=await httpsResponse(`${u.protocol}//${u.host}/6/system`,{timeoutMs:7000});
+    challenge=probe.headers['www-authenticate'];
+  }
+  if(!challenge)throw err('TV biedt geen Digest challenge aan voor deze API.',probe.status||502,'digest_failed');
+  let response;
+  for(let attempt=0;attempt<2;attempt++){
+    response=await httpsResponse(url,{method,body,headers:{Authorization:digestAuth(url,method,creds,challenge)},timeoutMs:8500});
+    if(response.status>=200&&response.status<300)return response.data;
+    if(response.status!==401||!response.headers['www-authenticate'])break;
+    challenge=response.headers['www-authenticate'];
+  }
+  throw err(response.data?.error_text||response.data?.error||`Secure TV HTTP ${response.status}`,response.status,'secure_http_error',response.data);
+}
 
 function randomId(){const chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';let out='';for(let i=0;i<16;i++)out+=chars[crypto.randomInt(chars.length)];return out}
 function pairingDevice(id){return {device_name:'Smart TV Controller',device_os:process.platform==='win32'?'Windows':'Desktop',app_name:'Smart TV Controller',type:'native',app_id:'app.id',id}}
@@ -83,7 +104,7 @@ const KEY_ALIASES={Settings:'Adjust',Menu:'Options',Power:'Standby',PlayPause:'P
 async function tvKey(d,key){return tvRequest(d,'input/key',{method:'POST',body:{key:KEY_ALIASES[key]||key},control:true})}
 async function tvVolume(d,v){let max=60;const cur=await optional(()=>tvRequest(d,'audio/volume'));if(cur.ok&&Number.isFinite(Number(cur.data.max)))max=Number(cur.data.max);return tvRequest(d,'audio/volume',{method:'POST',body:{muted:false,current:Math.max(0,Math.min(max,Number(v)))},control:true})}
 async function tvMute(d,muted){const cur=await optional(()=>tvRequest(d,'audio/volume'));return tvRequest(d,'audio/volume',{method:'POST',body:{muted:Boolean(muted),current:Number(cur.ok?cur.data.current:20)},control:true})}
-async function tvStatus(d){const [vol,act,power,ambi,system]=await Promise.all([optional(()=>tvRequest(d,'audio/volume')),optional(()=>tvRequest(d,'activities/current')),optional(()=>tvRequest(d,'powerstate')),optional(()=>tvRequest(d,'ambilight/currentconfiguration')),optional(()=>tvRequest(d,'system'))]);const out={connected:true,apiMode:d.apiMode,apiVersion:d.apiVersion||6,secureCredentials:!!d.credentials};if(vol.ok){out.volume=vol.data.current;out.muted=vol.data.muted;out.maxVolume=vol.data.max}if(act.ok){out.source=act.data.channel?.name||act.data.component?.label||act.data.component?.source||null;out.app=act.data.intent?.component?.packageName||act.data.component?.packageName||null}if(power.ok)out.power=power.data.powerstate||power.data.power||power.data.current;if(ambi.ok){out.ambilight=ambi.data.styleName||ambi.data.style||ambi.data.menuSetting||'On';out.ambilightConfiguration=ambi.data}out.capabilities={volume:vol.ok,activities:act.ok,power:power.ok,ambilight:ambi.ok,inputkey:!!system.data?.featuring?.jsonfeatures?.inputkey,applications:!!system.data?.featuring?.jsonfeatures?.applications,recordings:!!system.data?.featuring?.jsonfeatures?.recordings,textentry:!!system.data?.featuring?.jsonfeatures?.textentry};return out}
+async function tvStatus(d){const [vol,act,power,ambi,system]=await Promise.all([optional(()=>tvRequest(d,'audio/volume')),optional(()=>tvRequest(d,'activities/current')),optional(()=>tvRequest(d,'powerstate')),optional(()=>tvRequest(d,'ambilight/currentconfiguration')),optional(()=>tvRequest(d,'system'))]);if(![vol,act,power,ambi,system].some(x=>x.ok))throw err('TV reageert niet op de API. Controleer het IP en de PIN-koppeling.',503,'tv_unreachable');const out={connected:true,apiMode:d.apiMode,apiVersion:d.apiVersion||6,secureCredentials:!!d.credentials};if(vol.ok){out.volume=vol.data.current;out.muted=vol.data.muted;out.maxVolume=vol.data.max}if(act.ok){out.source=act.data.channel?.name||act.data.component?.label||act.data.component?.source||null;out.app=act.data.intent?.component?.packageName||act.data.component?.packageName||null}if(power.ok)out.power=power.data.powerstate||power.data.power||power.data.current;if(ambi.ok){out.ambilight=ambi.data.styleName||ambi.data.style||ambi.data.menuSetting||'On';out.ambilightConfiguration=ambi.data}out.capabilities={volume:vol.ok,activities:act.ok,power:power.ok,ambilight:ambi.ok,inputkey:!!system.data?.featuring?.jsonfeatures?.inputkey,applications:!!system.data?.featuring?.jsonfeatures?.applications,recordings:!!system.data?.featuring?.jsonfeatures?.recordings,textentry:!!system.data?.featuring?.jsonfeatures?.textentry};return out}
 
 async function tvApps(d){const r=await optional(()=>tvRequest(d,'applications'));if(!r.ok)return {apps:[],unavailable:true,reason:r.error,status:r.status,securePossible:!!d.credentials};const list=r.data.applications||r.data.apps||[];return {apps:list.map((a,i)=>({id:a.id||a.intent?.component?.packageName||String(i),name:a.label||a.name||a.intent?.component?.packageName||`App ${i+1}`,raw:a})),unavailable:false}}
 async function tvLaunch(d,a){const x=a.raw||a;if(x.intent)return tvRequest(d,'activities/launch',{method:'POST',body:x,control:true});if(x.id)return tvRequest(d,'activities/launch',{method:'POST',body:{intent:{component:{packageName:x.id}}},control:true});throw new Error('No launch intent')}
@@ -138,7 +159,25 @@ function localIPv4s(){const out=[];for(const xs of Object.values(os.networkInter
 function subnets(){return [...new Set(localIPv4s().map(ip=>ip.split('.').slice(0,3).join('.')))]}
 function tcp(host,port,timeout=650){return new Promise(resolve=>{const s=new net.Socket();let done=false;const finish=v=>{if(done)return;done=true;try{s.destroy()}catch{}resolve(v)};s.setTimeout(timeout);s.once('connect',()=>finish(true));s.once('timeout',()=>finish(false));s.once('error',()=>finish(false));s.connect(port,host)})}
 async function probe(ip){const [p1925,p1926]=await Promise.all([tcp(ip,1925),tcp(ip,1926)]);if(!p1925&&!p1926)return null;let d={id:`philips:${ip}`,ip,brand:'philips',name:'Philips TV',model:'Smart TV',api:'JointSpace',ports:{jointspace1925:p1925,jointspace1926:p1926}};if(p1925){const h=await tryHttpJointSpace(ip);if(h.ok)d={...d,name:h.data.name||d.name,model:h.data.model||h.data.name||d.model,api:`JointSpace HTTP v${h.apiVersion}`,apiVersion:h.apiVersion}}return d}
-async function discover(){const map=new Map();for(const d of Object.values(store.devices||{})){if(d?.ip){const p=await probe(d.ip);if(p)map.set(p.ip,{...d,...p,credentials:undefined})}}const client=new Client();client.on('response',async h=>{try{const loc=h.LOCATION||h.Location,ip=loc?new URL(loc).hostname:null;if(ip&&!map.has(ip)){const d=await probe(ip);if(d)map.set(ip,d)}}catch{}});try{client.search('ssdp:all')}catch{}await wait(2400);try{client.stop()}catch{}for(const subnet of subnets()){const ips=Array.from({length:254},(_,i)=>`${subnet}.${i+1}`);for(let n=0;n<ips.length;n+=24){const found=await Promise.all(ips.slice(n,n+24).map(probe));for(const d of found)if(d)map.set(d.ip,{...(map.get(d.ip)||{}),...d})}}return [...map.values()]}
+async function discover(){
+  const found=new Map(),candidates=new Set(Object.values(store.devices||{}).map(d=>d?.ip).filter(validIp));
+  const client=new Client();
+  client.on('response',headers=>{try{const loc=headers.LOCATION||headers.Location,ip=loc?new URL(loc).hostname:null;if(validIp(ip))candidates.add(ip)}catch{}});
+  try{client.search('ssdp:all')}catch{}
+  await wait(1800);
+  try{client.stop()}catch{}
+  for(const d of await Promise.all([...candidates].map(probe)))if(d){
+    const old=Object.values(store.devices||{}).find(x=>x?.ip===d.ip)||{};
+    found.set(d.ip,{...old,...d,credentials:undefined});
+  }
+  if(found.size)return [...found.values()];
+  const ips=[];
+  for(const subnet of subnets())for(let n=1;n<=254;n++)ips.push(`${subnet}.${n}`);
+  for(let n=0;n<ips.length;n+=64){
+    for(const d of await Promise.all(ips.slice(n,n+64).map(probe)))if(d)found.set(d.ip,d);
+  }
+  return [...found.values()];
+}
 async function diagnose(ip){const result={ip,tcp1925:await tcp(ip,1925,1200),tcp1926:await tcp(ip,1926,1200),httpV1:null,httpV6:null,httpRoot:null,secureSystem:null};for(const [k,url] of [['httpV1',`http://${ip}:1925/1/system`],['httpV6',`http://${ip}:1925/6/system`],['httpRoot',`http://${ip}:1925/system`]]){try{const r=await httpResponse(url,{timeoutMs:3500});result[k]={ok:r.ok,http:r.status,data:r.ok?r.data:undefined}}catch(e){result[k]={ok:false,error:e.message}}}try{const s=await httpsResponse(`https://${ip}:1926/6/system`,{method:'GET',timeoutMs:4500});result.secureSystem={ok:true,http:s.status,hasDigest:!!s.headers['www-authenticate']}}catch(e){result.secureSystem={ok:false,error:e.message,code:e.code||null}}return result}
 function getDeviceFromReq(req){const id=req.body?.deviceId||req.query?.deviceId,d=getSaved(id);if(!d)throw err('Unknown device',404,'unknown_device');return d}
 function sendError(res,e){const status=e.status&&e.status>=400&&e.status<600?e.status:400;res.status(status).json({error:e.message,code:e.code||null,details:e.data||null})}
@@ -146,9 +185,23 @@ function sendError(res,e){const status=e.status&&e.status>=400&&e.status<600?e.s
 app.get('/api/health',(req,res)=>res.json({ok:true,name:'Smart TV Controller Bridge',version:VERSION,localIPv4s:localIPv4s(),subnets:subnets(),mode:'persistent-http-with-secure-fallback',pairingProtected:true,bridgeAnimations:true}));
 app.get('/api/diagnose',async(req,res)=>{try{res.json(await diagnose(String(req.query.ip||'').trim()))}catch(e){sendError(res,e)}});
 app.post('/api/discover',async(req,res)=>{try{res.json({devices:await discover()})}catch(e){sendError(res,e)}});
-app.post('/api/connect',async(req,res)=>{try{const x=req.body||{};if(!x.ip)throw new Error('Missing TV IP');const id=`philips:${x.ip}`,old=getSaved(id)||{},h=await tryHttpJointSpace(x.ip);if(h.ok){const d=saveDevice({...old,...x,id,brand:'philips',apiMode:'http',apiVersion:h.apiVersion,paired:old.paired||false,name:h.data.name||x.name||old.name||'Philips TV',model:h.data.model||old.model||x.model||'Smart TV',credentials:old.credentials});return res.json({ok:true,device:sanitizeDevice(d),apiMode:'http',apiVersion:h.apiVersion,secureCredentials:!!d.credentials})}if(old.credentials){const d=saveDevice({...old,...x,id,brand:'philips',apiMode:'secure'});return res.json({ok:true,device:sanitizeDevice(d),apiMode:'secure',secureCredentials:true})}res.status(503).json({error:`TV found but JointSpace HTTP system endpoint is unavailable: ${h.error}`,temporary:true,device:sanitizeDevice(old)})}catch(e){sendError(res,e)}});
-app.post('/api/pair/request',async(req,res)=>{try{const ip=String(req.body?.ip||'').trim(),h=await tryHttpJointSpace(ip);if(h.ok)return res.status(409).json({error:'HTTP mode is active. Pairing was not started automatically.',pairingProtected:true});res.json(await pairRequest(ip))}catch(e){sendError(res,e)}});
-app.post('/api/pair/grant',async(req,res)=>{try{res.json(await pairGrant(String(req.body?.ip||'').trim(),req.body?.pin))}catch(e){sendError(res,e)}});
+app.post('/api/connect',async(req,res)=>{
+  try{
+    const x=req.body||{},ip=assertIp(String(x.ip||'').trim()),id=`philips:${ip}`,old=getSaved(id)||{};
+    const [h,securePort]=await Promise.all([tryHttpJointSpace(ip),tcp(ip,1926,1200)]);
+    if(h.ok){
+      const d=saveDevice({...old,...x,ip,id,brand:'philips',apiMode:'http',apiVersion:h.apiVersion,paired:!!old.credentials,name:h.data.name||x.name||old.name||'Philips TV',model:h.data.model||x.model||old.model||'Smart TV',credentials:old.credentials});
+      return res.json({ok:true,device:sanitizeDevice(d),apiMode:'http',apiVersion:h.apiVersion,secureCredentials:!!d.credentials});
+    }
+    if(securePort){
+      const d=saveDevice({...old,...x,ip,id,brand:'philips',apiMode:'secure',paired:!!old.credentials,credentials:old.credentials,pairingRequired:!old.credentials,name:x.name||old.name||'Philips TV'});
+      return res.json({ok:true,device:sanitizeDevice(d),apiMode:'secure',secureCredentials:!!d.credentials,pairingRequired:!d.credentials});
+    }
+    throw err('Geen TV bereikbaar op JointSpace 1925 of 1926. Controleer IP en netwerk.',503,'tv_unreachable',{httpError:h.error});
+  }catch(e){sendError(res,e)}
+});
+app.post('/api/pair/request',async(req,res)=>{try{const ip=assertIp(String(req.body?.ip||'').trim());res.json(await pairRequest(ip))}catch(e){sendError(res,e)}});
+app.post('/api/pair/grant',async(req,res)=>{try{res.json(await pairGrant(assertIp(String(req.body?.ip||'').trim()),req.body?.pin))}catch(e){sendError(res,e)}});
 app.get('/api/status',async(req,res)=>{try{res.json(await tvStatus(getDeviceFromReq(req)))}catch(e){sendError(res,e)}});
 app.post('/api/key',async(req,res)=>{try{await tvKey(getDeviceFromReq(req),req.body.key);res.json({ok:true})}catch(e){sendError(res,e)}});
 app.post('/api/volume',async(req,res)=>{try{await tvVolume(getDeviceFromReq(req),req.body.volume);res.json({ok:true})}catch(e){sendError(res,e)}});

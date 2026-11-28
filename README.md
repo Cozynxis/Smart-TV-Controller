@@ -55,3 +55,12 @@ Older Philips models with an unsecured JointSpace endpoint on port `1925` are at
 Philips JointSpace is the first working vendor adapter. Samsung, LG and generic Android/Google TV choices are present in the UI as expansion targets, but the bridge intentionally returns an unsupported-adapter message instead of pretending commands succeeded.
 
 Some capabilities vary by model/firmware. In particular, arbitrary per-zone static RGB Ambilight writing is not exposed consistently by Philips JointSpace; supported follow-video/follow-audio/off modes are attempted instead.
+
+## Verbindingsproblemen oplossen
+
+- Start de lokale bridge met `cd bridge && npm install && npm start` en open `http://localhost:8765` op dezelfde computer.
+- Controleer `http://localhost:8765/api/health` om te zien of de bridge draait.
+- Gebruik **Devices → Connect by IP** als de automatische scan geen TV vindt.
+- Philips TV's met alleen beveiligde JointSpace-poort 1926 kunnen nu eerst opgeslagen worden. Ga daarna naar **Remote → Remote activeren** om de PIN van de TV te gebruiken.
+- Via `http://localhost:8765/api/diagnose?ip=JOUW_TV_IP` kun je het netwerk en API-bereik controleren. Deel diagnostische uitvoer niet zomaar publiekelijk.
+- GitHub Pages draait niet de lokale bridge. De apparaten moeten op hetzelfde netwerk zitten.
