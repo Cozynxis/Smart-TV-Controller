@@ -68,21 +68,23 @@
       if(!tv){msg.textContent='Connect your TV first.';return}
       btn.disabled=true;$('#chaseStop').disabled=true;
       try{
-        const t=parseTopology(await api('/api/ambilight/topology?deviceId='+encodeURIComponent(tv.id)));
+        let t=parseTopology(await api('/api/ambilight/topology?deviceId='+encodeURIComponent(tv.id)));
+        if(!t.left&&!t.top&&!t.right)t=parseTopology(await api('/api/ambilight/info?deviceId='+encodeURIComponent(tv.id)));
         const sides=['left','top','right'].filter(side=>t[side]>0);
         if(sides.length<2)throw new Error('Not enough Ambilight zones');
         const seconds=Number($('#chaseSpeed').value)/1000;
         const c=rgb($('#chaseColor').value),b=Number($('#chaseBrightness').value)/100;
         const color=hex({r:c.r*b,g:c.g*b,b:c.b*b});
-        const fade=$('#chaseSmooth').checked?seconds*.25:.001;
+        const fade=$('#chaseSmooth').checked?seconds*.42:.001;
         const frames=[{time:0,pixels:{}}];
         sides.forEach((side,i)=>{
           const pixels={};for(let j=0;j<t[side];j++)pixels[side+':'+j]=color;
           const at=i*seconds;
           frames.push({time:at+fade,pixels},{time:at+seconds-fade,pixels},{time:at+seconds,pixels:{}});
         });
-        const animation={title:'Ambilight Chase',duration:sides.length*seconds,fps:20,easing:'smoothstep',loop:true,frames};
-        await api('/api/ambilight/animation/stop',{method:'POST',body:JSON.stringify({deviceId:tv.id})});
+        const animation={title:'Ambilight Chase',duration:sides.length*seconds,fps:25,easing:'smoothstep',loop:true,frames};
+        await api('/api/ambilight/animation/stop',{method:'POST',body:JSON.stringify({deviceId:tv.id})}).catch(()=>{});
+        await api('/api/ambilight/custom/stop',{method:'POST',body:JSON.stringify({deviceId:tv.id})});
         await api('/api/ambilight/custom/start',{method:'POST',body:JSON.stringify({deviceId:tv.id,animation})});
         chaseDevice=tv.id;msg.textContent='Chase started';
       }catch(e){msg.textContent=e.message}finally{btn.disabled=false;$('#chaseStop').disabled=false}
