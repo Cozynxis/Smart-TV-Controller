@@ -57,6 +57,40 @@
       <details id="creatorAdvanced"><summary>Meer opties</summary><div class="advanced-grid"><label>Totale duur<input id="creatorDuration" type="number" min="0.5" max="120" step="0.5" value="5"> sec</label><label>FPS<select id="creatorFps"><option>8</option><option selected>12</option><option>16</option><option>20</option></select></label><label>Overgang<select id="creatorEasing"><option value="smoothstep" selected>Extra smooth</option><option value="linear">Linear</option><option value="ease-in">Langzaam starten</option><option value="ease-out">Langzaam stoppen</option></select></label><label class="creator-check"><input id="creatorLoop" type="checkbox" checked> Blijven herhalen</label><label class="creator-check"><input id="creatorPingpong" type="checkbox"> Heen en terug</label></div></details>
       <div class="creator-actions simple-actions"><button id="creatorPreview" class="btn secondary">▶ Voorbeeld hier</button><button id="creatorSend" class="btn primary">▶ Afspelen op TV</button><button id="creatorStop" class="btn danger-fill">■ Stop</button><button id="creatorSave" class="btn ghost">Opslaan</button><select id="creatorLibrary"><option value="">Mijn opgeslagen animaties…</option></select></div>
       <div id="creatorStatus" class="notice subtle">Wachten op de TV-layout.</div>`;
+    const chase=document.createElement('section');
+    chase.className='creator card';
+    chase.innerHTML='<h3>Ambilight Chase</h3><p>Left → Top → Right. Only one side lights up at a time.</p><div class="creator-simple-tools"><label>Color<input type="color" id="chaseColor" value="#8355ff"></label><label>Speed (ms per side)<input type="range" id="chaseSpeed" min="500" max="3000" step="100" value="1000"><span id="chaseSpeedValue">1000 ms</span></label><label>Brightness<input type="range" id="chaseBrightness" min="5" max="100" value="100"></label><label><input type="checkbox" id="chaseSmooth" checked> Smooth fade</label></div><div class="creator-actions"><button class="btn primary" id="chaseStart">Start Chase</button><button class="btn ghost" id="chaseStop">Stop</button></div><div class="notice subtle" id="chaseStatus">Ready</div>';
+    ambi.append(chase);
+    $('#chaseSpeed').oninput=e=>$('#chaseSpeedValue').textContent=e.target.value+' ms';
+    let chaseDevice=null;
+    $('#chaseStart').onclick=async()=>{
+      const tv=currentTv(), msg=$('#chaseStatus'), btn=$('#chaseStart');
+      if(!tv){msg.textContent='Connect your TV first.';return}
+      btn.disabled=true;$('#chaseStop').disabled=true;
+      try{
+        const t=parseTopology(await api('/api/ambilight/topology?deviceId='+encodeURIComponent(tv.id)));
+        const sides=['left','top','right'].filter(side=>t[side]>0);
+        if(sides.length<2)throw new Error('Not enough Ambilight zones');
+        const seconds=Number($('#chaseSpeed').value)/1000;
+        const c=rgb($('#chaseColor').value),b=Number($('#chaseBrightness').value)/100;
+        const color=hex({r:c.r*b,g:c.g*b,b:c.b*b});
+        const fade=$('#chaseSmooth').checked?seconds*.25:.001;
+        const frames=[{time:0,pixels:{}}];
+        sides.forEach((side,i)=>{
+          const pixels={};for(let j=0;j<t[side];j++)pixels[side+':'+j]=color;
+          const at=i*seconds;
+          frames.push({time:at+fade,pixels},{time:at+seconds-fade,pixels},{time:at+seconds,pixels:{}});
+        });
+        const animation={title:'Ambilight Chase',duration:sides.length*seconds,fps:20,easing:'smoothstep',loop:true,frames};
+        await api('/api/ambilight/animation/stop',{method:'POST',body:JSON.stringify({deviceId:tv.id})});
+        await api('/api/ambilight/custom/start',{method:'POST',body:JSON.stringify({deviceId:tv.id,animation})});
+        chaseDevice=tv.id;msg.textContent='Chase started';
+      }catch(e){msg.textContent=e.message}finally{btn.disabled=false;$('#chaseStop').disabled=false}
+    };
+    $('#chaseStop').onclick=async()=>{
+      const id=chaseDevice||currentTv()?.id;if(!id)return;
+      try{await api('/api/ambilight/custom/stop',{method:'POST',body:JSON.stringify({deviceId:id})});chaseDevice=null;$('#chaseStatus').textContent='Stopped'}catch(e){$('#chaseStatus').textContent=e.message}
+    };
     ambi.append(box);bind();loadLibrary();loadTopology(true);
   }
 
